@@ -1,0 +1,111 @@
+name: Verify Upstream Simply Love Compatibility
+
+on:
+  schedule:
+    # Weekly compatibility check against latest upstream Simply-Love/Simply-Love-SM5
+    - cron: '0 9 * * 1'
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  verify-hooks:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout ITGmania-Launcher
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build ITGmaniaLauncher
+        run: |
+          dotnet publish launcher/ITGmaniaLauncher.csproj `
+            -c Release `
+            -r win-x64 `
+            --no-self-contained `
+            -p:PublishSingleFile=true `
+            -o launcher-out
+
+      - name: Clone latest upstream Simply-Love-SM5
+        shell: pwsh
+        id: upstream
+        run: |
+          git clone --depth 1 --branch itgmania-release https://github.com/Simply-Love/Simply-Love-SM5.git upstream-sl
+          $sha = (git -C upstream-sl rev-parse --short HEAD).Trim()
+          $ver = (Select-String -Path "upstream-sl/ThemeInfo.ini" -Pattern "^Version=(.+)$").Matches[0].Groups[1].Value.Trim()
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Fetched upstream Simply Love $ver ($sha)"
+
+      - name: Verify overlays and 5 surgical hooks apply cleanly
+        shell: pwsh
+        id: patch
+        run: |
+          Copy-Item -Path "theme-overlay/*" -Destination "upstream-sl" -Recurse -Force
+          $out = & ".\launcher-out\ITGmaniaLauncher.exe" --verify-patch "$((Resolve-Path 'upstream-sl').Path)" 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0) {
+            echo "failed=true" >> $env:GITHUB_OUTPUT
+            "log<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            $out | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 1
+          }
+
+      - name: Open issue on scheduled compatibility failure
+        if: failure() && steps.patch.outputs.failed == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        uses: actions/github-script@v7
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_VER: ${{ steps.upstream.outputs.version }}
+          PATCH_LOG: ${{ steps.patch.outputs.log }}
+        with:
+          script: |
+            const sha = process.env.UPSTREAM_SHA;
+            const ver = process.env.UPSTREAM_VER;
+            const log = process.env.PATCH_LOG || '(no output)';
+            const title = `Simply Love upstream compatibility drift (${ver} @ ${sha})`;
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+            });
+            const openIssue = existing.data.find(i => i.title.startsWith('Simply Love upstream compatibility drift'));
+            const body = [
+              `Automated hook verification against \`Simply-Love/Simply-Love-SM5\` (\`itgmania-release\` ${ver} @ \`${sha}\`) failed.`,
+              '',
+              '### Patcher Output',
+              '```text',
+              log.trim(),
+              '```',
+              '',
+              'Update the affected anchor(s) in `launcher/Services/ThemePatcher.cs` and re-run this workflow.',
+            ].join('\n');
+
+            if (openIssue) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: openIssue.number,
+                title,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+            }
